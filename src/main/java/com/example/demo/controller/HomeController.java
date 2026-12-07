@@ -9,4 +9,9 @@ public class HomeController {
 	public String home() {
 		return "index";
 	}
+
+	@RequestMapping("/supply-chain")
+	public String supplyChain() {
+		return "supply-chain";
+	}
 }

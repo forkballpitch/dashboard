@@ -1,14 +1,33 @@
-# This is a sample build configuration for Java (Maven).
-# Check our guides at https://confluence.atlassian.com/x/zd-5Mw for more examples.
+# Build, generate an SBOM, ingest it into GUAC and run the supply-chain release gate.
 # Only use spaces to indent your .yml configuration.
-# -----
-# You can specify a custom docker image from Docker Hub as your build environment.
+#
+# Repository variables:
+#   GUAC_GRAPHQL_URL  GUAC GraphQL endpoint reachable from the runner (e.g. https://guac.internal/query).
+#                     When unset the GUAC step is skipped, so the build behaves as before.
+#   GUAC_VERSION      guacone release to download (default v0.14.0; match your GUAC server).
+#   GATE_ENFORCE      "true" to fail the pipeline when the gate fails. Default: report only.
+#   MAX_CRITICAL, MAX_HIGH, MIN_SCORECARD, REQUIRE_PROVENANCE, TRUSTED_BUILDERS: gate policy (see scripts/supply-chain-gate.js).
 image: maven:3.3.9
 
 pipelines:
   default:
     - step:
+        name: Build & SBOM
         caches:
           - maven
-        script: # Modify the commands below to build your repository.
-          - mvn -B verify # -B batch mode makes Maven less verbose
+        script:
+          - mvn -B verify
+          # CycloneDX SBOM of the runtime dependency tree -> target/bom.json
+          - mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.7.9:makeAggregateBom -DoutputFormat=json -DoutputName=bom
+        artifacts:
+          - target/bom.json
+    - step:
+        name: GUAC ingest & supply-chain gate
+        image: node:20
+        script:
+          - if [ -z "$GUAC_GRAPHQL_URL" ]; then echo "GUAC_GRAPHQL_URL is not set - skipping GUAC ingest and gate"; exit 0; fi
+          - curl -sSfL -o /usr/local/bin/guacone "https://github.com/guacsec/guac/releases/download/${GUAC_VERSION:-v0.14.0}/guacone-linux-amd64"
+          - chmod +x /usr/local/bin/guacone
+          # ingest the SBOM and certify its packages against OSV in the same pass
+          - guacone collect files target/bom.json --gql-addr "$GUAC_GRAPHQL_URL" --add-vuln-on-ingest
+          - node scripts/supply-chain-gate.js pkg:maven/com.example/bootdemo || [ "$GATE_ENFORCE" != "true" ]

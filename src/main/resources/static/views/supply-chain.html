@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>CI/CD 공급망 보안 · GUAC</title>
+	<link rel="stylesheet" href="/css/app/supply-chain.css"/>
+</head>
+<body ng-app="supplyChain" ng-controller="SupplyChainController" ng-cloak>
+<div class="sc">
+	<header class="sc-header">
+		<div>
+			<h1>CI/CD 공급망 보안</h1>
+			<p class="muted">GUAC 그래프 기반 · SBOM · 취약점 · SLSA 출처증명 · OpenSSF Scorecard · 릴리스 게이트</p>
+		</div>
+		<div class="sc-actions">
+			<span class="source-pill" ng-class="state.mode">
+				<span class="dot"></span>
+				<span ng-if="state.mode === 'live'">GUAC 연결됨 · {{state.endpoint}}</span>
+				<span ng-if="state.mode === 'demo'">데모 데이터</span>
+			</span>
+			<button class="btn" ng-click="refresh()" ng-disabled="state.loading">{{state.loading ? '불러오는 중…' : 'GUAC 새로고침'}}</button>
+			<button class="btn" ng-click="useDemo()" ng-if="state.mode === 'live'">데모 보기</button>
+			<button class="btn primary" ng-click="exportGate()" ng-disabled="!model">게이트 결과 내보내기</button>
+		</div>
+	</header>
+
+	<div class="notice" ng-if="state.mode === 'demo' && state.fallbackReason">
+		<strong>GUAC에 연결하지 못해 데모 데이터를 표시합니다.</strong>
+		<span class="muted">{{state.fallbackReason}}</span>
+		— <code>guac.graphql.url</code> 설정 또는 <code>GUAC_GRAPHQL_URL</code> 환경변수를 확인하세요.
+	</div>
+	<div class="notice subtle" ng-if="state.mode === 'live' && state.errors.length">
+		일부 쿼리 실패:
+		<span ng-repeat="e in state.errors"><code>{{e.query}}</code> {{e.message | short:80}}<span ng-if="!$last">, </span></span>
+	</div>
+
+	<section class="kpis" ng-if="model">
+		<div class="kpi">
+			<div class="kpi-label">SBOM 등록 애플리케이션</div>
+			<div class="kpi-value">{{model.apps.length}}</div>
+			<div class="kpi-sub">추적 패키지 {{model.packageCount}}개</div>
+		</div>
+		<div class="kpi">
+			<div class="kpi-label">릴리스 게이트</div>
+			<div class="kpi-value gate-split">
+				<span class="status fail" title="차단"><i>✕</i>{{gateCounts.fail}}</span>
+				<span class="status warn" title="경고"><i>!</i>{{gateCounts.warn}}</span>
+				<span class="status pass" title="통과"><i>✓</i>{{gateCounts.pass}}</span>
+			</div>
+			<div class="kpi-sub">차단 · 경고 · 통과</div>
+		</div>
+		<div class="kpi">
+			<div class="kpi-label">Critical / High 취약점</div>
+			<div class="kpi-value">{{model.counts.critical}} <span class="muted small">/ {{model.counts.high}}</span></div>
+			<div class="kpi-sub">고유 발견 {{model.counts.total}}건</div>
+		</div>
+		<div class="kpi">
+			<div class="kpi-label">악성·금지 컴포넌트</div>
+			<div class="kpi-value">{{model.bad.length}}</div>
+			<div class="kpi-sub">CertifyBad 등록</div>
+		</div>
+		<div class="kpi">
+			<div class="kpi-label">SLSA 출처증명 커버리지</div>
+			<div class="kpi-value">{{slsaCoverage}} <span class="muted small">/ {{model.apps.length}}</span></div>
+			<div class="meter"><div class="meter-fill" ng-style="{width: (model.apps.length ? slsaCoverage / model.apps.length * 100 : 0) + '%'}"></div></div>
+		</div>
+		<div class="kpi">
+			<div class="kpi-label">평균 Scorecard</div>
+			<div class="kpi-value">{{avgScore === null ? '–' : (avgScore | number:1)}} <span class="muted small">/ 10</span></div>
+			<div class="kpi-sub">저장소 {{model.scorecards.length}}개</div>
+		</div>
+	</section>
+
+	<nav class="tabs" ng-if="model">
+		<button ng-class="{active: tab === 'gate'}" ng-click="setTab('gate')">릴리스 게이트</button>
+		<button ng-class="{active: tab === 'vulns'}" ng-click="setTab('vulns')">취약점</button>
+		<button ng-class="{active: tab === 'slsa'}" ng-click="setTab('slsa')">빌드 출처 (SLSA)</button>
+		<button ng-class="{active: tab === 'scorecard'}" ng-click="setTab('scorecard')">소스 보안 (Scorecard)</button>
+		<button ng-class="{active: tab === 'impact'}" ng-click="setTab('impact')">영향 분석</button>
+		<button ng-class="{active: tab === 'policy'}" ng-click="setTab('policy')">정책</button>
+	</nav>
+
+	<!-- ================= Release gate ================= -->
+	<section class="panel" ng-if="model && tab === 'gate'">
+		<div class="panel-head">
+			<h2>애플리케이션별 릴리스 게이트</h2>
+			<div class="legend">
+				<span ng-repeat="s in ['critical','high','medium','low']"><span class="swatch sev-{{s}}"></span>{{s | uppercase}}</span>
+			</div>
+		</div>
+		<table class="grid clickable">
+			<thead><tr>
+				<th>게이트</th><th>애플리케이션</th><th class="w-bar">취약점 (심각도별)</th><th>SLSA</th><th>Scorecard</th><th>악성 컴포넌트</th>
+			</tr></thead>
+			<tbody>
+			<tr ng-repeat-start="app in model.apps" ng-click="select(app)" ng-class="{selected: selected === app}">
+				<td><span class="status {{app.gate.status}}"><i>{{app.gate.status === 'fail' ? '✕' : app.gate.status === 'warn' ? '!' : '✓'}}</i>{{app.gate.status === 'fail' ? '차단' : app.gate.status === 'warn' ? '경고' : '통과'}}</span></td>
+				<td><div class="strong">{{app.pkg.name}} <span class="muted">{{app.pkg.version}}</span></div><div class="mono muted small">{{app.pkg.purl | short:60}}</div></td>
+				<td>
+					<div class="stack">
+						<div class="stack-bar">
+							<span ng-repeat="s in ['critical','high','medium','low','unknown']" ng-if="app.counts[s]"
+								class="seg sev-{{s}}" ng-style="{width: sevWidth(app.counts[s])}"
+								title="{{s | uppercase}}: {{app.counts[s]}}건"></span>
+						</div>
+						<span class="stack-total">{{app.counts.total}}</span>
+					</div>
+					<div class="small muted">C {{app.counts.critical}} · H {{app.counts.high}} · M {{app.counts.medium}} · L {{app.counts.low}}</div>
+				</td>
+				<td>
+					<span ng-if="app.provenance" class="status" ng-class="app.provenance.trusted ? 'pass' : 'warn'"><i>{{app.provenance.trusted ? '✓' : '!'}}</i>{{app.provenance.version}}</span>
+					<span ng-if="!app.provenance" class="status fail"><i>✕</i>없음</span>
+				</td>
+				<td><span ng-if="app.scorecard" class="strong">{{app.scorecard.score | number:1}}</span><span ng-if="!app.scorecard" class="muted">–</span></td>
+				<td><span ng-if="app.bad.length" class="status fail"><i>✕</i>{{app.bad.length}}</span><span ng-if="!app.bad.length" class="muted">0</span></td>
+			</tr>
+			<tr ng-repeat-end ng-if="selected === app" class="detail-row">
+				<td colspan="6">
+					<div class="detail">
+						<div>
+							<h3>게이트 점검 항목</h3>
+							<ul class="checks">
+								<li ng-repeat="c in app.gate.checks">
+									<span class="status {{c.status}}"><i>{{c.status === 'fail' ? '✕' : c.status === 'warn' ? '!' : '✓'}}</i></span>
+									<span class="strong">{{c.name}}</span>
+									<span class="muted">{{c.detail | short:90}}</span>
+								</li>
+							</ul>
+							<h3>추적 정보</h3>
+							<dl class="kv">
+								<dt>SBOM</dt><dd class="mono">{{app.sbom.uri | short:70}} <span class="muted">({{app.sbom.origin}})</span></dd>
+								<dt>아티팩트</dt><dd class="mono"><span ng-repeat="d in app.artifacts">{{d | digest}} </span><span ng-if="!app.artifacts.length" class="muted">IsOccurrence 없음</span></dd>
+								<dt>소스</dt><dd class="mono">{{app.source || '–'}}</dd>
+								<dt>빌더</dt><dd class="mono">{{app.provenance.builder || '–' | short:80}}</dd>
+							</dl>
+						</div>
+						<div>
+							<h3>의존성 트리 ({{app.dependencies.length}})</h3>
+							<ul class="tree">
+								<li ng-repeat="d in app.dependencies | orderBy:['depth','pkg.name']" ng-style="{'padding-left': (d.depth - 1) * 16 + 'px'}">
+									<span class="mono">{{d.pkg.name}}@{{d.pkg.version}}</span>
+									<span class="tag" ng-if="d.depth > 1">전이 · {{d.path.join(' → ')}}</span>
+									<a href="" class="small" ng-click="impactFor(d.pkg.nameKey); $event.stopPropagation()">영향 범위</a>
+								</li>
+							</ul>
+							<h3 ng-if="app.bad.length">악성·금지 컴포넌트</h3>
+							<ul class="checks" ng-if="app.bad.length">
+								<li ng-repeat="b in app.bad"><span class="status fail"><i>✕</i></span><span class="mono">{{b.label}}</span> <span class="muted">{{b.justification}}</span></li>
+							</ul>
+						</div>
+					</div>
+				</td>
+			</tr>
+			</tbody>
+		</table>
+		<p class="muted small" ng-if="!model.apps.length">GUAC에 SBOM(HasSBOM)이 없습니다. CI에서 SBOM을 생성해 <code>guacone collect files</code>로 수집하세요.</p>
+	</section>
+
+	<!-- ================= Vulnerabilities ================= -->
+	<section class="panel" ng-if="model && tab === 'vulns'">
+		<div class="panel-head">
+			<h2>취약점 (CertifyVuln)</h2>
+			<div class="filters">
+				<input type="search" ng-model="vulnFilter.text" placeholder="CVE, 패키지, 앱 검색">
+				<select ng-model="vulnFilter.severity">
+					<option value="">모든 심각도</option>
+					<option ng-repeat="s in severities" value="{{s}}">{{s | uppercase}}</option>
+				</select>
+			</div>
+		</div>
+		<table class="grid">
+			<thead><tr><th>심각도</th><th>ID</th><th>CVSS</th><th>패키지</th><th>애플리케이션</th><th>유입 경로</th><th>스캐너</th></tr></thead>
+			<tbody>
+			<tr ng-repeat="r in vulnRowList">
+				<td><span class="sev-label"><span class="swatch sev-{{r.v.severity}}"></span>{{r.v.severity | uppercase}}</span></td>
+				<td><a class="mono" target="_blank" rel="noopener" ng-href="https://osv.dev/vulnerability/{{r.v.id}}">{{r.v.id}}</a></td>
+				<td class="num">{{r.v.score === null ? '–' : (r.v.score | number:1)}}</td>
+				<td class="mono">{{r.v.pkg.name}}@{{r.v.pkg.version}}</td>
+				<td>{{r.app.pkg.name}}</td>
+				<td class="small muted"><span ng-if="r.v.path.length">{{r.v.path.join(' → ')}} → {{r.v.pkg.name}}</span><span ng-if="!r.v.path.length">직접</span></td>
+				<td class="small muted">{{r.v.scanner}}</td>
+			</tr>
+			</tbody>
+		</table>
+	</section>
+
+	<!-- ================= SLSA ================= -->
+	<section class="panel" ng-if="model && tab === 'slsa'">
+		<div class="panel-head"><h2>빌드 출처증명 (HasSLSA)</h2></div>
+		<table class="grid">
+			<thead><tr><th>애플리케이션</th><th>상태</th><th>SLSA</th><th>빌더</th><th>빌드 정의</th><th>빌드 시간</th></tr></thead>
+			<tbody>
+			<tr ng-repeat="app in model.apps">
+				<td><div class="strong">{{app.pkg.name}}</div><div class="mono muted small">{{app.artifacts[0] | digest}}</div></td>
+				<td>
+					<span ng-if="!app.provenance" class="status fail"><i>✕</i>출처증명 없음</span>
+					<span ng-if="app.provenance && app.provenance.trusted" class="status pass"><i>✓</i>신뢰된 빌더</span>
+					<span ng-if="app.provenance && !app.provenance.trusted" class="status warn"><i>!</i>미검증 빌더</span>
+				</td>
+				<td>{{app.provenance.version || '–'}}</td>
+				<td class="mono small">{{app.provenance.builder | short:70}}</td>
+				<td class="small">
+					<div ng-repeat="p in app.provenance.predicate | filter:{key:'configSource'}" class="mono">{{p.value | short:60}}</div>
+				</td>
+				<td class="small muted">{{app.provenance.startedOn | date:'yyyy-MM-dd HH:mm'}}<span ng-if="app.provenance"> ~ {{app.provenance.finishedOn | date:'HH:mm'}}</span></td>
+			</tr>
+			</tbody>
+		</table>
+		<p class="muted small">신뢰 빌더 목록은 <a href="" ng-click="setTab('policy')">정책</a> 탭에서 바꿀 수 있습니다.</p>
+	</section>
+
+	<!-- ================= Scorecard ================= -->
+	<section class="panel" ng-if="model && tab === 'scorecard'">
+		<div class="panel-head">
+			<h2>소스 저장소 보안 (OpenSSF Scorecard)</h2>
+			<div class="legend small">
+				<span>0</span><span class="ramp"></span><span>10</span><span class="muted">· 빈 칸 = 해당 없음</span>
+			</div>
+		</div>
+		<div class="scroll-x">
+			<table class="grid heat">
+				<thead><tr><th>저장소</th><th class="num">종합</th><th ng-repeat="c in scorecardChecks" class="rot"><span>{{c}}</span></th></tr></thead>
+				<tbody>
+				<tr ng-repeat="sc in model.scorecards | orderBy:'score'">
+					<td class="mono">{{sc.repo}}</td>
+					<td class="num strong">{{sc.score | number:1}}</td>
+					<td ng-repeat="c in scorecardChecks" class="cell" ng-style="heatStyle(checkScore(sc, c))" title="{{c}}: {{checkScore(sc, c) === null || checkScore(sc, c) < 0 ? '해당 없음' : checkScore(sc, c)}}">
+						{{checkScore(sc, c) === null || checkScore(sc, c) < 0 ? '' : checkScore(sc, c)}}
+					</td>
+				</tr>
+				</tbody>
+			</table>
+		</div>
+		<p class="muted small">CI/CD 관련 핵심: <b>Dangerous-Workflow</b>(pull_request_target 등 위험 트리거), <b>Token-Permissions</b>(GITHUB_TOKEN 최소권한), <b>Pinned-Dependencies</b>(액션·이미지 해시 고정), <b>Signed-Releases</b>.</p>
+	</section>
+
+	<!-- ================= Impact ================= -->
+	<section class="panel" ng-if="model && tab === 'impact'">
+		<div class="panel-head">
+			<h2>영향 분석 (Blast radius)</h2>
+			<div class="filters">
+				<input type="search" ng-model="impact.query" ng-change="runImpact()" ng-model-options="{debounce: 200}" placeholder="CVE ID 또는 패키지 (예: CVE-2023-44487, jackson-databind)">
+			</div>
+		</div>
+		<div class="chips">
+			<span class="muted small">예시:</span>
+			<a href="" class="chip" ng-click="impactFor('CVE-2023-44487')">CVE-2023-44487</a>
+			<a href="" class="chip" ng-click="impactFor('jackson-databind')">jackson-databind</a>
+			<a href="" class="chip" ng-click="impactFor('flatmap-stream')">flatmap-stream</a>
+		</div>
+		<p ng-if="impact.query && !impact.results.length" class="muted">영향받는 애플리케이션이 없습니다.</p>
+		<p ng-if="impact.results.length" class="strong">{{impact.results.length}}개 애플리케이션이 영향을 받습니다.</p>
+		<div class="impact" ng-repeat="r in impact.results">
+			<div class="impact-head">
+				<span class="status {{r.app.gate.status}}"><i>{{r.app.gate.status === 'fail' ? '✕' : r.app.gate.status === 'warn' ? '!' : '✓'}}</i></span>
+				<span class="strong">{{r.app.pkg.name}} {{r.app.pkg.version}}</span>
+				<span class="mono muted small">{{r.app.source}}</span>
+			</div>
+			<ul class="tree">
+				<li ng-repeat="h in r.hits">
+					<span ng-if="h.kind === 'vuln'" class="sev-label"><span class="swatch sev-{{h.severity}}"></span>{{h.label}}</span>
+					<span ng-if="h.kind === 'pkg'" class="mono">{{h.label}}</span>
+					<span class="muted small">경로: {{h.path.join(' → ')}}</span>
+				</li>
+			</ul>
+		</div>
+	</section>
+
+	<!-- ================= Policy ================= -->
+	<section class="panel" ng-if="model && tab === 'policy'">
+		<div class="panel-head"><h2>릴리스 게이트 정책</h2></div>
+		<form class="policy" ng-submit="applyPolicy()">
+			<label>허용 Critical 취약점 수 <span class="muted small">(초과 시 차단)</span>
+				<input type="number" min="0" ng-model="policy.maxCritical"></label>
+			<label>허용 High 취약점 수 <span class="muted small">(초과 시 경고)</span>
+				<input type="number" min="0" ng-model="policy.maxHigh"></label>
+			<label>최소 Scorecard 점수 <span class="muted small">(미만 시 경고)</span>
+				<input type="number" min="0" max="10" step="0.5" ng-model="policy.minScorecard"></label>
+			<label class="inline"><input type="checkbox" ng-model="policy.requireProvenance"> SLSA 출처증명 필수 <span class="muted small">(없으면 차단, 끄면 경고)</span></label>
+			<label class="full">신뢰된 빌더 URI 접두사 <span class="muted small">(줄마다 하나)</span>
+				<textarea rows="4" ng-model="policyText.trustedBuilders"></textarea></label>
+			<div class="full">
+				<button class="btn primary" type="submit">적용</button>
+				<button class="btn" type="button" ng-click="resetPolicy()">기본값</button>
+				<span class="muted small">정책은 이 브라우저에 저장됩니다. 동일 규칙을 CI 단계에서도 강제하려면 README의 게이트 스크립트를 참고하세요.</span>
+			</div>
+		</form>
+	</section>
+
+	<footer class="muted small" ng-if="state.loadedAt">마지막 갱신 {{state.loadedAt | date:'yyyy-MM-dd HH:mm:ss'}}</footer>
+</div>
+
+<script src="/js/lib/angular.min.js"></script>
+<script src="/js/app/guac/guac-queries.js"></script>
+<script src="/js/app/guac/guac-sample.js"></script>
+<script src="/js/app/guac/SupplyChainController.js"></script>
+</body>
+</html>

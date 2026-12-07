@@ -1,0 +1,216 @@
+(function () {
+	'use strict';
+
+	var DEFAULT_POLICY = {
+		maxCritical: 0,
+		maxHigh: 5,
+		minScorecard: 6,
+		requireProvenance: true,
+		trustedBuilders: [
+			'https://github.com/slsa-framework/slsa-github-generator/',
+			'https://github.com/actions/runner/github-hosted',
+			'https://cloudbuild.googleapis.com/'
+		]
+	};
+	var POLICY_KEY = 'supplyChain.policy';
+
+	var SCORECARD_CHECKS = ['Dangerous-Workflow', 'Token-Permissions', 'Pinned-Dependencies', 'Branch-Protection',
+		'Code-Review', 'Signed-Releases', 'SAST', 'CI-Tests', 'Vulnerabilities', 'Dependency-Update-Tool'];
+
+	angular.module('supplyChain', [])
+		.controller('SupplyChainController', ['$scope', '$http', '$q', function ($scope, $http, $q) {
+			var raw = {};
+
+			$scope.tab = 'gate';
+			// a setter, because a plain `tab = ...` inside ng-if would only touch the child scope
+			$scope.setTab = function (tab) { $scope.tab = tab; };
+			$scope.severities = GuacModel.SEVERITIES;
+			$scope.scorecardChecks = SCORECARD_CHECKS;
+			$scope.policy = loadPolicy();
+			$scope.policyText = { trustedBuilders: $scope.policy.trustedBuilders.join('\n') };
+			$scope.vulnFilter = { text: '', severity: '' };
+			$scope.impact = { query: '' };
+			$scope.state = { loading: false, mode: 'live', errors: [], endpoint: '', loadedAt: null };
+
+			$http.get('/api/guac/config').then(function (r) { $scope.state.endpoint = r.data.endpoint; });
+
+			$scope.refresh = function () {
+				$scope.state.loading = true;
+				$scope.state.errors = [];
+				var keys = Object.keys(GuacModel.QUERIES);
+				var calls = keys.map(function (key) {
+					return $http.post('/api/guac/query', { query: GuacModel.QUERIES[key] }).then(function (r) {
+						if (r.data.errors && r.data.errors.length) throw { data: r.data };
+						return r.data.data;
+					}).catch(function (e) {
+						var msg = e && e.data && e.data.errors ? e.data.errors[0].message : ('HTTP ' + (e && e.status));
+						$scope.state.errors.push({ query: key, message: msg });
+						return null;
+					});
+				});
+				$q.all(calls).then(function (results) {
+					var live = {};
+					keys.forEach(function (k, i) { live[k] = results[i]; });
+					if (!live.vulns && !live.sboms) {
+						$scope.state.fallbackReason = $scope.state.errors.length ? $scope.state.errors[0].message : 'GUAC 응답 없음';
+						useDemo();
+					} else {
+						$scope.state.mode = 'live';
+						raw = live;
+						recompute();
+					}
+				}).finally(function () {
+					$scope.state.loading = false;
+					$scope.state.loadedAt = new Date();
+				});
+			};
+
+			function useDemo() {
+				$scope.state.mode = 'demo';
+				raw = window.GUAC_SAMPLE;
+				recompute();
+			}
+			$scope.useDemo = function () {
+				$scope.state.fallbackReason = null;
+				$scope.state.errors = [];
+				useDemo();
+			};
+
+			function recompute() {
+				var selected = $scope.selected && $scope.selected.pkg.purl;
+				$scope.model = GuacModel.buildModel(raw, $scope.policy);
+				var m = $scope.model;
+				$scope.maxAppVulns = Math.max.apply(null, [1].concat(m.apps.map(function (a) { return a.counts.total; })));
+				$scope.gateCounts = { pass: 0, warn: 0, fail: 0 };
+				m.apps.forEach(function (a) { $scope.gateCounts[a.gate.status]++; });
+				$scope.slsaCoverage = m.apps.filter(function (a) { return a.provenance; }).length;
+				var scored = m.scorecards.map(function (s) { return s.score; });
+				$scope.avgScore = scored.length ? scored.reduce(function (a, b) { return a + b; }, 0) / scored.length : null;
+				$scope.selected = m.apps.filter(function (a) { return a.pkg.purl === selected; })[0] || null;
+				$scope.runImpact();
+			}
+
+			/* ---------- interactions ---------- */
+
+			$scope.select = function (app) {
+				$scope.selected = $scope.selected === app ? null : app;
+			};
+
+			$scope.sevWidth = function (count) {
+				return (count / $scope.maxAppVulns * 100) + '%';
+			};
+
+			// cached: returning fresh row objects from a function in ng-repeat would never settle the digest
+			$scope.$watchGroup(['vulnFilter.text', 'vulnFilter.severity', 'model'], function () {
+				$scope.vulnRowList = buildVulnRows();
+			});
+
+			function buildVulnRows() {
+				if (!$scope.model) return [];
+				var f = $scope.vulnFilter, text = f.text.toLowerCase();
+				var rows = [];
+				$scope.model.apps.forEach(function (app) {
+					app.vulns.forEach(function (v) {
+						if (f.severity && v.severity !== f.severity) return;
+						if (text && (v.id + ' ' + v.pkg.purl + ' ' + app.pkg.name).toLowerCase().indexOf(text) < 0) return;
+						rows.push({ app: app, v: v });
+					});
+				});
+				var rank = { critical: 0, high: 1, medium: 2, low: 3, unknown: 4 };
+				return rows.sort(function (a, b) {
+					return rank[a.v.severity] - rank[b.v.severity] || (b.v.score || 0) - (a.v.score || 0);
+				});
+			}
+
+			$scope.checkScore = function (sc, check) {
+				var v = sc.checks[check];
+				return v === undefined ? null : v;
+			};
+
+			$scope.heatStyle = function (score) {
+				if (score === null || score < 0) return {};
+				var steps = ['#cce3fd', '#b6d5f8', '#9dc8f7', '#84b9f3', '#6aabf1', '#519ced', '#338ced', '#257de0', '#2370cd', '#1b64be', '#1757ac'];
+				return { background: steps[Math.round(score)], color: score >= 6 ? '#ffffff' : '#191919' };
+			};
+
+			/* blast radius: which apps pull in a package or are hit by a vulnerability id */
+			$scope.runImpact = function () {
+				var q = ($scope.impact.query || '').trim().toLowerCase();
+				$scope.impact.results = [];
+				if (!q || !$scope.model) return;
+				$scope.model.apps.forEach(function (app) {
+					var hits = [];
+					app.vulns.forEach(function (v) {
+						if (v.id.toLowerCase().indexOf(q) >= 0) {
+							hits.push({ kind: 'vuln', label: v.id, pkg: v.pkg.purl, path: v.path.concat([v.pkg.name]), severity: v.severity });
+						}
+					});
+					app.dependencies.forEach(function (d) {
+						if (d.pkg.purl.toLowerCase().indexOf(q) >= 0) {
+							hits.push({ kind: 'pkg', label: d.pkg.purl, pkg: d.pkg.purl, path: d.path.concat([d.pkg.name]), depth: d.depth });
+						}
+					});
+					if (hits.length) $scope.impact.results.push({ app: app, hits: hits });
+				});
+			};
+			$scope.impactFor = function (text) {
+				$scope.impact.query = text;
+				$scope.setTab('impact');
+				$scope.runImpact();
+			};
+
+			/* ---------- policy ---------- */
+
+			$scope.applyPolicy = function () {
+				$scope.policy.trustedBuilders = $scope.policyText.trustedBuilders.split('\n')
+					.map(function (s) { return s.trim(); }).filter(Boolean);
+				try { localStorage.setItem(POLICY_KEY, angular.toJson($scope.policy)); } catch (e) { /* storage disabled */ }
+				recompute();
+			};
+			$scope.resetPolicy = function () {
+				$scope.policy = angular.copy(DEFAULT_POLICY);
+				$scope.policyText.trustedBuilders = $scope.policy.trustedBuilders.join('\n');
+				$scope.applyPolicy();
+			};
+
+			function loadPolicy() {
+				try {
+					var stored = JSON.parse(localStorage.getItem(POLICY_KEY));
+					if (stored) return angular.extend(angular.copy(DEFAULT_POLICY), stored);
+				} catch (e) { /* ignore */ }
+				return angular.copy(DEFAULT_POLICY);
+			}
+
+			$scope.exportGate = function () {
+				var report = $scope.model.apps.map(function (a) {
+					return {
+						purl: a.pkg.purl, gate: a.gate.status, checks: a.gate.checks, vulnerabilities: a.counts,
+						provenance: a.provenance ? { builder: a.provenance.builder, slsaVersion: a.provenance.version } : null,
+						source: a.source, scorecard: a.scorecard ? a.scorecard.score : null
+					};
+				});
+				var blob = new Blob([angular.toJson({ generatedAt: new Date(), mode: $scope.state.mode, policy: $scope.policy, apps: report }, true)],
+					{ type: 'application/json' });
+				var link = document.createElement('a');
+				link.href = URL.createObjectURL(blob);
+				link.download = 'supply-chain-gate.json';
+				link.click();
+			};
+
+			$scope.refresh();
+		}])
+		.filter('short', function () {
+			return function (s, n) {
+				if (!s) return '';
+				n = n || 40;
+				return s.length > n ? s.substring(0, n - 1) + '…' : s;
+			};
+		})
+		.filter('digest', function () {
+			return function (d) {
+				if (!d) return '';
+				var i = d.indexOf(':');
+				return i >= 0 ? d.substring(0, i + 13) + '…' : d.substring(0, 12) + '…';
+			};
+		});
+})();
