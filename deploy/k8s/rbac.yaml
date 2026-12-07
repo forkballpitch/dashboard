@@ -1,0 +1,46 @@
+# Read-only access for the supply-chain dashboard: list pods in every namespace, nothing else.
+# Apply in each cluster you want to see:  kubectl apply -f deploy/k8s/rbac.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: supply-chain
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: supply-chain-dashboard
+  namespace: supply-chain
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: supply-chain-dashboard-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: supply-chain-dashboard-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: supply-chain-dashboard-reader
+subjects:
+  - kind: ServiceAccount
+    name: supply-chain-dashboard
+    namespace: supply-chain
+---
+# Only needed when the dashboard runs OUTSIDE this cluster: a token for clusters.targets[n].token-file.
+#   kubectl -n supply-chain get secret supply-chain-dashboard-token -o jsonpath='{.data.token}' | base64 -d > token
+#   kubectl -n supply-chain get secret supply-chain-dashboard-token -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+apiVersion: v1
+kind: Secret
+metadata:
+  name: supply-chain-dashboard-token
+  namespace: supply-chain
+  annotations:
+    kubernetes.io/service-account.name: supply-chain-dashboard
+type: kubernetes.io/service-account-token

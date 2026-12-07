@@ -65,6 +65,15 @@
 			<div class="kpi-value">{{slsaCoverage}} <span class="muted small">/ {{model.apps.length}}</span></div>
 			<div class="meter"><div class="meter-fill" ng-style="{width: (model.apps.length ? slsaCoverage / model.apps.length * 100 : 0) + '%'}"></div></div>
 		</div>
+		<div class="kpi" ng-class="{'kpi-alert': model.runtime.blockedRunning.length}">
+			<div class="kpi-label">운영 중인 차단 대상</div>
+			<div class="kpi-value" ng-if="model.runtime.configured">
+				<span ng-class="{'status fail': model.runtime.blockedRunning.length}"><i ng-if="model.runtime.blockedRunning.length">✕</i>{{model.runtime.blockedRunning.length}}</span>
+				<span class="muted small">앱</span></div>
+			<div class="kpi-value muted" ng-if="!model.runtime.configured">–</div>
+			<div class="kpi-sub" ng-if="model.runtime.configured">GUAC 미등록 이미지 {{model.runtime.unknown.length}}개</div>
+			<div class="kpi-sub" ng-if="!model.runtime.configured">클러스터 미연결</div>
+		</div>
 		<div class="kpi">
 			<div class="kpi-label">평균 Scorecard</div>
 			<div class="kpi-value">{{avgScore === null ? '–' : (avgScore | number:1)}} <span class="muted small">/ 10</span></div>
@@ -75,6 +84,7 @@
 	<nav class="tabs" ng-if="model">
 		<button ng-class="{active: tab === 'gate'}" ng-click="setTab('gate')">릴리스 게이트</button>
 		<button ng-class="{active: tab === 'graph'}" ng-click="setTab('graph')">공급망 그래프</button>
+		<button ng-class="{active: tab === 'runtime'}" ng-click="setTab('runtime')">운영 배포 (클러스터)</button>
 		<button ng-class="{active: tab === 'vulns'}" ng-click="setTab('vulns')">취약점</button>
 		<button ng-class="{active: tab === 'slsa'}" ng-click="setTab('slsa')">빌드 출처 (SLSA)</button>
 		<button ng-class="{active: tab === 'scorecard'}" ng-click="setTab('scorecard')">소스 보안 (Scorecard)</button>
@@ -92,7 +102,7 @@
 		</div>
 		<table class="grid clickable">
 			<thead><tr>
-				<th>게이트</th><th>애플리케이션</th><th class="w-bar">취약점 (심각도별)</th><th>SLSA</th><th>Scorecard</th><th>악성 컴포넌트</th>
+				<th>게이트</th><th>애플리케이션</th><th class="w-bar">취약점 (심각도별)</th><th>SLSA</th><th>Scorecard</th><th>악성 컴포넌트</th><th>운영 배포</th>
 			</tr></thead>
 			<tbody>
 			<tr ng-repeat-start="app in model.apps" ng-click="select(app)" ng-class="{selected: selected === app}">
@@ -115,9 +125,13 @@
 				</td>
 				<td><span ng-if="app.scorecard" class="strong">{{app.scorecard.score | number:1}}</span><span ng-if="!app.scorecard" class="muted">–</span></td>
 				<td><span ng-if="app.bad.length" class="status fail"><i>✕</i>{{app.bad.length}}</span><span ng-if="!app.bad.length" class="muted">0</span></td>
+				<td class="small">
+					<div ng-repeat="w in app.deployments"><span class="mono">{{w.cluster}}/{{w.namespace}}</span> <span class="muted">×{{w.replicas}}</span></div>
+					<span ng-if="!app.deployments.length" class="muted">–</span>
+				</td>
 			</tr>
 			<tr ng-repeat-end ng-if="selected === app" class="detail-row">
-				<td colspan="6">
+				<td colspan="7">
 					<div class="detail">
 						<div>
 							<h3>게이트 점검 항목</h3>
@@ -135,6 +149,7 @@
 								<dt>아티팩트</dt><dd class="mono"><span ng-repeat="d in app.artifacts">{{d | digest}} </span><span ng-if="!app.artifacts.length" class="muted">IsOccurrence 없음</span></dd>
 								<dt>소스</dt><dd class="mono">{{app.source || '–'}}</dd>
 								<dt>빌더</dt><dd class="mono">{{app.provenance.builder || '–' | short:80}}</dd>
+								<dt>운영 배포</dt><dd class="mono"><div ng-repeat="w in app.deployments">{{w.cluster}} · {{w.namespace}} · {{w.kind}}/{{w.name}} ({{w.ready}}/{{w.replicas}} Ready)</div><span ng-if="!app.deployments.length" class="muted">이 아티팩트를 실행 중인 워크로드 없음</span></dd>
 							</dl>
 						</div>
 						<div>
@@ -184,6 +199,7 @@
 			<span class="status warn"><i>!</i>경고·High/Medium</span>
 			<span class="status pass"><i>✓</i>통과·신뢰</span>
 			<span ng-repeat="s in ['critical','high','medium','low']"><span class="swatch sev-{{s}}"></span>{{s | uppercase}}</span>
+			<span ng-if="model.runtime.configured" class="muted">배포 노드 = 해당 아티팩트를 실행 중인 클러스터 워크로드</span>
 			<span><svg width="28" height="8"><line x1="0" y1="4" x2="28" y2="4" class="gedge dashed"/></svg> 증거 없음 (끊긴 연결)</span>
 			<span class="muted">노드에 마우스를 올리면 연결 경로, 클릭하면 상세</span>
 		</div>
@@ -230,6 +246,7 @@
 				<span class="strong mono">{{graphSel.full || graphSel.label}}</span>
 				<span class="muted">{{graphSel.sub}}</span>
 			</div>
+			<p ng-if="graphSel.type === 'deploy'" class="mono small">{{graphSel.workload.image}} · {{graphSel.workload.digest | digest}}</p>
 			<p ng-if="graphSel.missing" class="muted">GUAC에 이 연결을 뒷받침하는 증거가 없습니다. CI에서 해당 메타데이터(SLSA provenance, 아티팩트 다이제스트, 소스 매핑)를 수집하세요.</p>
 			<p ng-if="graphSel.bad"><span class="status fail"><i>✕</i>CertifyBad</span> {{graphSel.bad.justification}}</p>
 			<ul class="tree" ng-if="graphSel.vulnList.length">
@@ -245,6 +262,61 @@
 				<a ng-if="graphSel.type === 'vuln'" target="_blank" rel="noopener" ng-href="https://osv.dev/vulnerability/{{graphSel.label}}">OSV에서 보기</a>
 			</p>
 		</div>
+	</section>
+
+
+	<!-- ================= Runtime (Kubernetes) ================= -->
+	<section class="panel" ng-if="model && tab === 'runtime'">
+		<div class="panel-head">
+			<h2>운영 배포 (Kubernetes ↔ GUAC)</h2>
+			<div class="filters" ng-if="model.runtime.configured">
+				<select ng-model="runtimeFilter.cluster">
+					<option value="">모든 클러스터</option>
+					<option ng-repeat="c in model.runtime.clusters" value="{{c.name}}">{{c.name}}</option>
+				</select>
+				<label class="toggle"><input type="checkbox" ng-model="runtimeFilter.onlyRisk"> 문제 있는 것만</label>
+			</div>
+		</div>
+
+		<div ng-if="!model.runtime.configured" class="notice subtle">
+			<strong>연결된 클러스터가 없습니다.</strong>
+			대시보드를 클러스터 안에서 실행하면 서비스어카운트로 자동 연결되고, 외부 클러스터는
+			<code>clusters.targets[n].api-server / token-file / ca-file</code>로 추가합니다.
+			필요한 권한은 <code>deploy/k8s/rbac.yaml</code>(pods get/list 읽기 전용)입니다.
+		</div>
+
+		<div class="cluster-chips" ng-if="model.runtime.configured">
+			<span ng-repeat="c in model.runtime.clusters" class="chip-static">
+				<span class="status" ng-class="c.ok ? 'pass' : 'fail'"><i>{{c.ok ? '✓' : '✕'}}</i></span>
+				<span class="strong">{{c.name}}</span>
+				<span class="muted small" ng-if="c.ok">컨테이너 {{c.count}}개</span>
+				<span class="small" ng-if="!c.ok" style="color: var(--critical-text)">{{c.error | short:120}}</span>
+			</span>
+		</div>
+
+		<table class="grid" ng-if="model.runtime.configured">
+			<thead><tr><th>상태</th><th>클러스터 / 네임스페이스</th><th>워크로드</th><th>이미지</th><th>실행 중 다이제스트</th><th>GUAC 애플리케이션</th><th class="num">Ready</th></tr></thead>
+			<tbody>
+			<tr ng-repeat="w in runtimeRows() | orderBy:['app ? 1 : 0', 'cluster', 'namespace']">
+				<td><span class="status {{runtimeStatus(w).status}}"><i>{{runtimeStatus(w).status === 'fail' ? '✕' : runtimeStatus(w).status === 'warn' ? '!' : '✓'}}</i>{{runtimeStatus(w).label}}</span></td>
+				<td class="mono">{{w.cluster}} / {{w.namespace}}</td>
+				<td><div class="strong">{{w.name}}</div><div class="muted small">{{w.kind}} · {{w.container}}</div></td>
+				<td class="mono small">{{w.image | short:48}}</td>
+				<td class="mono small">{{w.digest ? (w.digest | digest) : '–'}}</td>
+				<td>
+					<a href="" ng-if="w.app" ng-click="showGraph(w.app)">{{w.app.pkg.name}} {{w.app.pkg.version}}</a>
+					<span ng-if="w.app" class="muted small">C {{w.app.counts.critical}} · H {{w.app.counts.high}}</span>
+					<span ng-if="!w.app && w.digest" class="muted small">SBOM·출처증명 없음 — CI를 거치지 않았거나 미수집</span>
+					<span ng-if="!w.digest" class="muted small">태그만으로 실행 중 (digest pinning 필요)</span>
+				</td>
+				<td class="num">{{w.ready}}/{{w.replicas}}</td>
+			</tr>
+			</tbody>
+		</table>
+		<p class="muted small" ng-if="model.runtime.configured">
+			매칭 기준: 컨테이너가 실제로 실행 중인 이미지 다이제스트(<code>status.containerStatuses[].imageID</code>) = GUAC 아티팩트 다이제스트(<code>IsOccurrence</code>/<code>HasSLSA</code>).
+			GUAC에 없는 이미지는 SBOM·취약점·출처증명을 확인할 수 없는 상태입니다.
+		</p>
 	</section>
 
 	<!-- ================= Vulnerabilities ================= -->

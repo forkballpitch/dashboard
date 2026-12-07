@@ -50,7 +50,7 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monosp
 .notice { background: #fff7e6; border: 1px solid #f5d48a; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; }
 .notice.subtle { background: var(--surface-1); border-color: var(--border); }
 
-.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 16px; }
 .kpi { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
 .kpi-label { font-size: 12px; color: var(--text-secondary); }
 .kpi-value { font-size: 28px; font-weight: 650; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
@@ -133,6 +133,14 @@ table.grid { width: 100%; border-collapse: collapse; }
 .policy .full { grid-column: 1 / -1; }
 .policy textarea { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
 .policy .full .btn { margin-right: 8px; }
+
+/* ---------- runtime ---------- */
+.kpi-alert { border-color: var(--critical); box-shadow: inset 3px 0 0 var(--critical); }
+.kpi-value .status { font-size: 28px; }
+.kpi-value .status i { width: 22px; height: 22px; font-size: 13px; }
+.cluster-chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.chip-static { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 999px; padding: 3px 12px 3px 6px; }
+.gnode.t-deploy .box { fill: #f3f8fe; }
 
 /* ---------- supply-chain graph ---------- */
 .filters input[type=checkbox] { min-width: 0; padding: 0; }

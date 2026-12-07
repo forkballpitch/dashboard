@@ -20,6 +20,7 @@
 	angular.module('supplyChain', [])
 		.controller('SupplyChainController', ['$scope', '$http', '$q', '$timeout', function ($scope, $http, $q, $timeout) {
 			var raw = {};
+			var runtime = null;
 
 			$scope.tab = 'gate';
 			// a setter, because a plain `tab = ...` inside ng-if would only touch the child scope
@@ -48,7 +49,10 @@
 						return null;
 					});
 				});
-				$q.all(calls).then(function (results) {
+				var runtimeCall = $http.get('/api/clusters/workloads').then(function (r) { return r.data; })
+					.catch(function (e) { return { configured: true, clusters: [{ name: '(api)', ok: false, error: 'HTTP ' + e.status }] }; });
+				$q.all(calls.concat([runtimeCall])).then(function (results) {
+					var liveRuntime = results.pop();
 					var live = {};
 					keys.forEach(function (k, i) { live[k] = results[i]; });
 					if (!live.vulns && !live.sboms) {
@@ -57,6 +61,7 @@
 					} else {
 						$scope.state.mode = 'live';
 						raw = live;
+						runtime = liveRuntime;
 						recompute();
 					}
 				}).finally(function () {
@@ -68,6 +73,7 @@
 			function useDemo() {
 				$scope.state.mode = 'demo';
 				raw = window.GUAC_SAMPLE;
+				runtime = window.RUNTIME_SAMPLE;
 				recompute();
 			}
 			$scope.useDemo = function () {
@@ -78,7 +84,7 @@
 
 			function recompute() {
 				var selected = $scope.selected && $scope.selected.pkg.purl;
-				$scope.model = GuacModel.buildModel(raw, $scope.policy);
+				$scope.model = GuacModel.buildModel(raw, $scope.policy, runtime);
 				var m = $scope.model;
 				$scope.maxAppVulns = Math.max.apply(null, [1].concat(m.apps.map(function (a) { return a.counts.total; })));
 				$scope.gateCounts = { pass: 0, warn: 0, fail: 0 };
@@ -161,7 +167,23 @@
 
 			/* ---------- supply-chain graph ---------- */
 
-			var TYPE_LABEL = { source: '소스', builder: '빌드', artifact: '아티팩트', app: '애플리케이션', package: '패키지', vuln: '취약점' };
+			var TYPE_LABEL = { source: '소스', builder: '빌드', artifact: '아티팩트', deploy: '배포', app: '애플리케이션', package: '패키지', vuln: '취약점' };
+
+			$scope.runtimeFilter = { cluster: '', onlyRisk: false };
+			$scope.runtimeRows = function () {
+				var rt = $scope.model && $scope.model.runtime;
+				if (!rt) return [];
+				return rt.workloads.filter(function (w) {
+					if ($scope.runtimeFilter.cluster && w.cluster !== $scope.runtimeFilter.cluster) return false;
+					if ($scope.runtimeFilter.onlyRisk && w.app && w.app.gate.status === 'pass') return false;
+					return true;
+				});
+			};
+			$scope.runtimeStatus = function (w) {
+				if (!w.digest) return { status: 'warn', label: '다이제스트 미확인' };
+				if (!w.app) return { status: 'warn', label: 'GUAC 미등록 이미지' };
+				return { status: w.app.gate.status, label: w.app.gate.status === 'fail' ? '차단 대상 운영 중' : w.app.gate.status === 'warn' ? '경고' : '통과' };
+			};
 			$scope.typeLabel = TYPE_LABEL;
 			$scope.graphOpts = { app: '', hideVulns: false, riskOnly: false, zoom: 1 };
 
@@ -195,7 +217,7 @@
 				return g.columns.filter(function (c) { return c.type; }).map(function (c) {
 					var label = c.type === 'package' ? (pkgCols++ ? '전이 의존성 (IsDependency)' : '직접 의존성 (IsDependency)')
 						: { source: '소스 저장소 (HasSourceAt)', builder: '빌더 (HasSLSA)', artifact: '아티팩트 (IsOccurrence)',
-							app: '애플리케이션 (HasSBOM)', vuln: '취약점 (CertifyVuln)' }[c.type];
+							app: '애플리케이션 (HasSBOM)', vuln: '취약점 (CertifyVuln)', deploy: '운영 배포 (Kubernetes)' }[c.type];
 					return { x: c.x, label: label };
 				});
 			}
@@ -211,7 +233,7 @@
 				return $scope.graphFocus && $scope.graphFocus[e.from] && $scope.graphFocus[e.to];
 			};
 			$scope.chainEdge = function (e) {
-				return e.kind !== 'IsDependency' && e.kind !== 'CertifyVuln';
+				return !e.long && e.kind !== 'IsDependency' && e.kind !== 'CertifyVuln';
 			};
 			$scope.zoomGraph = function (f) {
 				if (f === 'fit') return fitGraph();

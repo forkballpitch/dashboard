@@ -80,6 +80,31 @@
 		return Object.keys(obj).map(function (k) { return { check: k, score: obj[k] }; });
 	}
 
+	function W(ns, kind, name, container, image, digest, replicas, ready) {
+		return { namespace: ns, kind: kind, name: name, container: container, image: image,
+			digest: digest ? 'sha256:' + digest : null, replicas: replicas, ready: ready === undefined ? replicas : ready };
+	}
+
+	/* same shape as GET /api/clusters/workloads */
+	global.RUNTIME_SAMPLE = {
+		configured: true,
+		clusters: [
+			{ name: 'prod-kr', ok: true, workloads: [
+				W('payments', 'Deployment', 'payments-api', 'api', 'ghcr.io/acme/payments-api:v1.8.0', DIG.pay, 3),
+				W('web', 'Deployment', 'web-portal', 'web', 'ghcr.io/acme/web-portal:3.2.0', DIG.web, 4),
+				W('internal', 'Deployment', 'dashboard', 'app', 'registry.acme.io/dashboard:0.0.1-SNAPSHOT', DIG.boot, 2, 1),
+				W('ingress-nginx', 'DaemonSet', 'ingress-nginx-controller', 'controller', 'registry.k8s.io/ingress-nginx/controller:v1.9.4',
+					'5679a9a3bd4d5b3e1a2d0c8f7e6b4a39d2c1f0e8b7a6d5c4b3a291807f6e5d4c', 6)
+			] },
+			{ name: 'staging-kr', ok: true, workloads: [
+				W('payments', 'Deployment', 'payments-api', 'api', 'ghcr.io/acme/payments-api:v1.8.0', DIG.pay, 1),
+				W('web', 'Deployment', 'web-portal', 'web', 'ghcr.io/acme/web-portal:3.3.0-rc1',
+					'e2b7c9a1d4f6083b5e7a9c1d3f5b7e9a0c2e4f6a8b0d2f4a6c8e0b2d4f6a8c0e', 1),
+				W('debug', 'Pod', 'netshoot', 'netshoot', 'nicolaka/netshoot:latest', null, 1)
+			] }
+		]
+	};
+
 	global.GUAC_SAMPLE = {
 		vulns: { CertifyVuln: vulnList.map(function (v) { return vuln(v[0], v[1]); }) },
 		vulnMeta: {

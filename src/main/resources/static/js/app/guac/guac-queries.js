@@ -87,7 +87,7 @@
 
 	/* ---------- model ---------- */
 
-	function buildModel(raw, policy) {
+	function buildModel(raw, policy, runtime) {
 		var data = function (key, field) { return raw[key] && raw[key][field] || []; };
 
 		// CVSS score per vulnerability id (highest one wins)
@@ -213,13 +213,42 @@
 			app.gate = evaluateGate(app, policy);
 			return app;
 		});
+		var rt = attachRuntime(apps, runtime);
+
 		apps.sort(function (a, b) { return gateRank(b.gate.status) - gateRank(a.gate.status) || b.counts.total - a.counts.total; });
 
 		return {
 			apps: apps, vulns: vulns, bad: bad, slsa: slsa, scorecards: scorecards,
 			packageCount: Object.keys(pkgIndex).length, counts: countSeverities(uniqueFindings(vulns)),
-			depEdges: depEdges, pkgIndex: pkgIndex
+			depEdges: depEdges, pkgIndex: pkgIndex, runtime: rt
 		};
+	}
+
+	/* ---------- runtime (Kubernetes) ---------- */
+
+	/* match each running container to a GUAC artifact by image digest */
+	function attachRuntime(apps, runtime) {
+		var rt = { configured: !!(runtime && runtime.configured), clusters: [], workloads: [], unknown: [], blockedRunning: [] };
+		var appByDigest = {};
+		apps.forEach(function (a) {
+			a.deployments = [];
+			a.artifacts.forEach(function (d) { appByDigest[d.replace(/^sha256:/, '')] = a; });
+		});
+		(runtime && runtime.clusters || []).forEach(function (c) {
+			rt.clusters.push({ name: c.name, ok: c.ok, error: c.error, count: (c.workloads || []).length });
+			(c.workloads || []).forEach(function (w) {
+				var digest = w.digest ? w.digest.replace(/^sha256:/, '') : null;
+				var app = digest ? appByDigest[digest] || null : null;
+				var row = angularCopy(w, { cluster: c.name, app: app, id: c.name + '/' + w.namespace + '/' + w.name + '/' + w.container });
+				rt.workloads.push(row);
+				if (app) app.deployments.push(row);
+				else rt.unknown.push(row);
+			});
+		});
+		apps.forEach(function (a) {
+			if (a.gate.status === 'fail' && a.deployments.length) rt.blockedRunning.push(a);
+		});
+		return rt;
 	}
 
 	function angularCopy(src, extra) {
@@ -308,6 +337,7 @@
 
 	/* ---------- supply-chain graph (source → build → artifact → app → deps → vulns) ---------- */
 
+	var L_DEPLOY = 3, L_APP = 4;
 	var NODE_W = 210, VULN_W = 170, NODE_H = 46, COL_GAP = 72, ROW_GAP = 14, PAD = 16;
 	var SEV_RANK = { critical: 0, high: 1, medium: 2, low: 3, unknown: 4 };
 
@@ -350,7 +380,15 @@
 				: { type: 'artifact', label: '아티팩트 없음', sub: 'IsOccurrence 없음', missing: true, status: 'warn', layer: 2 });
 
 			node(appId, { type: 'app', label: app.pkg.name + '@' + app.pkg.version, full: app.pkg.purl, sub: 'SBOM · ' + (app.sbom.origin || 'HasSBOM'),
-				status: app.gate.status, layer: 3, pkg: app.pkg, app: app });
+				status: app.gate.status, layer: L_APP, pkg: app.pkg, app: app });
+
+			(app.deployments || []).forEach(function (w) {
+				var did = 'deploy:' + w.id;
+				node(did, { type: 'deploy', label: w.cluster + '/' + w.namespace, full: w.cluster + ' · ' + w.namespace + ' · ' + w.kind + '/' + w.name + ' (' + w.container + ')',
+					sub: w.kind + '/' + w.name + ' · ' + w.ready + '/' + w.replicas + ' Ready', status: app.gate.status === 'pass' ? 'none' : app.gate.status,
+					layer: L_DEPLOY, workload: w, appId: appId });
+				edge(artId, did, 'running');
+			});
 
 			edge(srcId, builderId, 'builtFrom', !p || !app.source);
 			edge(builderId, artId, 'builtBy', !p || !digest);
@@ -363,7 +401,7 @@
 				var cur = queue.shift();
 				(model.depEdges[cur.nameKey] || []).forEach(function (e) {
 					var id = 'pkg:' + e.pkg.nameKey;
-					node(id, { type: 'package', label: pkgLabel(e.pkg), full: e.pkg.purl, pkg: e.pkg, layer: 4 });
+					node(id, { type: 'package', label: pkgLabel(e.pkg), full: e.pkg.purl, pkg: e.pkg, layer: L_APP + 1 });
 					edge('pkg:' + cur.nameKey, id, 'IsDependency');
 					if (!seen[e.pkg.nameKey]) { seen[e.pkg.nameKey] = true; queue.push(e.pkg); }
 				});
@@ -371,7 +409,7 @@
 
 			app.vulns.forEach(function (v) {
 				var pid = 'pkg:' + v.pkg.nameKey;
-				if (!nodes[pid]) node(pid, { type: 'package', label: pkgLabel(v.pkg), full: v.pkg.purl, pkg: v.pkg, layer: 4 });
+				if (!nodes[pid]) node(pid, { type: 'package', label: pkgLabel(v.pkg), full: v.pkg.purl, pkg: v.pkg, layer: L_APP + 1 });
 				var pn = nodes[pid];
 				pn.vulns = pn.vulns || {};
 				pn.vulns[v.id] = v;
@@ -458,11 +496,11 @@
 			var changed = false;
 			edges.forEach(function (e) {
 				var a = nodes[e.from], b = nodes[e.to];
-				if (b.type === 'package' && b.layer < a.layer + 1 && a.layer + 1 < 4 + ids.length) { b.layer = a.layer + 1; changed = true; }
+				if (b.type === 'package' && b.layer < a.layer + 1 && a.layer + 1 < L_APP + 1 + ids.length) { b.layer = a.layer + 1; changed = true; }
 			});
 			if (!changed) break;
 		}
-		var maxPkg = 3;
+		var maxPkg = L_APP;
 		ids.forEach(function (id) { if (nodes[id].type === 'package' || nodes[id].type === 'app') maxPkg = Math.max(maxPkg, nodes[id].layer); });
 		ids.forEach(function (id) { if (nodes[id].type === 'vuln') nodes[id].layer = maxPkg + 1; });
 
@@ -512,6 +550,7 @@
 				var mx = (x1 + x2) / 2;
 				e.d = 'M' + x1 + ',' + y1 + ' C' + mx + ',' + y1 + ' ' + mx + ',' + y2 + ' ' + x2 + ',' + y2;
 			}
+			e.long = b.layer - a.layer > 1;
 			e.lx = (x1 + x2) / 2;
 			e.ly = (y1 + y2) / 2 - 6;
 		});
@@ -541,6 +580,9 @@
 		set[id] = true;
 		walk(id, up);
 		walk(id, down);
+		// a deployment runs its app: include the app and everything it pulls in
+		var n = graph.byId[id];
+		if (n && n.appId && graph.byId[n.appId]) { set[n.appId] = true; walk(n.appId, down); }
 		return set;
 	}
 

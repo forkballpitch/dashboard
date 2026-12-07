@@ -11,6 +11,7 @@ GUAC GraphQL에서 다음 데이터를 읽어 애플리케이션 단위로 묶�
 |---|---|---|
 | 릴리스 게이트 | 아래 전체 | 앱별 차단/경고/통과, 점검 항목, 의존성 트리 |
 | 공급망 그래프 | 아래 전체 | 소스 → 빌더 → 아티팩트 → 앱 → 직접/전이 의존성 → 취약점 체인. 끊긴 연결(provenance·소스 매핑 없음)은 빨간 점선, 마우스오버 시 경로 강조, 클릭 시 상세 |
+| 운영 배포 (클러스터) | Kubernetes pods ↔ GUAC 아티팩트 | 실행 중 이미지 다이제스트를 GUAC와 매칭: 차단 대상이 운영 중인지, GUAC에 없는(SBOM·출처증명 없는) 이미지, 태그로만 실행 중인 이미지 |
 | 취약점 | `CertifyVuln`, `vulnerabilityMetadata` | CVE/GHSA, CVSS 심각도, 전이 의존성 유입 경로 |
 | 빌드 출처 (SLSA) | `HasSLSA`, `IsOccurrence` | 아티팩트별 provenance 유무, 빌더 신뢰 여부, 빌드 정의 |
 | 소스 보안 (Scorecard) | `scorecards`, `HasSourceAt` | OpenSSF Scorecard 히트맵 (Dangerous-Workflow, Token-Permissions, Pinned-Dependencies …) |
@@ -58,6 +59,33 @@ open http://localhost:8090/supply-chain
 
 > 이 프로젝트는 Java 8 대상(Spring Boot 1.5)입니다. JDK 17+에서 실행하려면
 > `--add-opens java.base/java.lang=ALL-UNNAMED --add-opens java.base/java.lang.invoke=ALL-UNNAMED`가 필요합니다.
+
+### Kubernetes 클러스터 연결
+
+컨테이너가 실제로 실행 중인 이미지 다이제스트(`status.containerStatuses[].imageID`)를 GUAC 아티팩트 다이제스트와 매칭합니다.
+권한은 **pods get/list (읽기 전용)** 하나만 필요합니다.
+
+```bash
+kubectl apply -f deploy/k8s/rbac.yaml     # 연결할 클러스터마다
+```
+
+- **대시보드가 클러스터 안에서 실행될 때:** `supply-chain-dashboard` 서비스어카운트로 띄우면 자동 연결됩니다 (`clusters.in-cluster=auto`).
+- **외부 클러스터:** `rbac.yaml`이 만드는 토큰 Secret에서 `token`과 `ca.crt`를 꺼내 마운트하고 설정합니다.
+
+```properties
+clusters.targets[0].name = prod-kr
+clusters.targets[0].api-server = https://prod-kr.example.internal:6443
+clusters.targets[0].token-file = /etc/clusters/prod-kr/token
+clusters.targets[0].ca-file = /etc/clusters/prod-kr/ca.crt
+clusters.targets[0].namespaces = payments,web   # 생략하면 전체 네임스페이스
+```
+
+클러스터별 연결 실패(401, TLS 등)는 화면에 클러스터 단위로 표시되고, 나머지 클러스터는 정상 표시됩니다.
+
+주의: 매칭은 GUAC에 수집된 다이제스트가 **레지스트리 다이제스트와 같은 것**일 때만 됩니다. 멀티아키텍처 이미지는
+런타임이 인덱스 다이제스트 대신 플랫폼별 매니페스트 다이제스트를 보고할 수 있으니, CI에서 이미지 SBOM/provenance를
+`docker buildx imagetools inspect`로 확인한 다이제스트(또는 `syft <image>@sha256:...`)로 수집하세요.
+EKS/GKE의 exec 기반 kubeconfig 인증은 지원하지 않습니다. 서비스어카운트 토큰을 쓰세요.
 
 ### CI 게이트
 
