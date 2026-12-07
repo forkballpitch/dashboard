@@ -305,8 +305,248 @@
 
 	function gateRank(s) { return s === 'fail' ? 2 : s === 'warn' ? 1 : 0; }
 
+
+	/* ---------- supply-chain graph (source → build → artifact → app → deps → vulns) ---------- */
+
+	var NODE_W = 210, VULN_W = 170, NODE_H = 46, COL_GAP = 72, ROW_GAP = 14, PAD = 16;
+	var SEV_RANK = { critical: 0, high: 1, medium: 2, low: 3, unknown: 4 };
+
+	function buildGraph(model, apps, opts) {
+		opts = opts || {};
+		var nodes = {}, edges = [], edgeSeen = {};
+
+		function node(id, n) {
+			if (!nodes[id]) { n.id = id; nodes[id] = n; }
+			return nodes[id];
+		}
+		function edge(from, to, kind, dashed) {
+			var k = from + '>' + to;
+			if (edgeSeen[k] || from === to) return;
+			edgeSeen[k] = true;
+			edges.push({ from: from, to: to, kind: kind, dashed: !!dashed });
+		}
+
+		apps.forEach(function (app) {
+			var appId = 'pkg:' + app.pkg.nameKey;
+			var sc = app.scorecard;
+			var srcId = app.source ? 'src:' + app.source : 'src:none:' + app.pkg.purl;
+			node(srcId, app.source ? {
+				type: 'source', label: app.source, missing: false, layer: 0,
+				sub: sc ? 'Scorecard ' + sc.score.toFixed(1) : 'Scorecard 없음',
+				status: !sc ? 'warn' : (sc.checks['Dangerous-Workflow'] === 0 || sc.score < opts.minScorecard ? 'warn' : 'pass')
+			} : { type: 'source', label: '소스 매핑 없음', sub: 'HasSourceAt 없음', missing: true, layer: 0, status: 'warn' });
+
+			var p = app.provenance;
+			var builderId = p ? 'builder:' + p.builder : 'builder:none:' + app.pkg.purl;
+			node(builderId, p ? {
+				type: 'builder', label: shortBuilder(p.builder), full: p.builder, sub: 'SLSA ' + (p.version || ''),
+				status: p.trusted ? 'pass' : 'warn', layer: 1
+			} : { type: 'builder', label: '출처증명 없음', sub: 'HasSLSA 없음', missing: true, layer: 1,
+				status: opts.requireProvenance ? 'fail' : 'warn' });
+
+			var digest = app.artifacts[0];
+			var artId = digest ? 'art:' + digest : 'art:none:' + app.pkg.purl;
+			node(artId, digest ? { type: 'artifact', label: digest.replace(/^(\w+:)(.{12}).*$/, '$1$2…'), full: digest, sub: '빌드 아티팩트', status: 'none', layer: 2 }
+				: { type: 'artifact', label: '아티팩트 없음', sub: 'IsOccurrence 없음', missing: true, status: 'warn', layer: 2 });
+
+			node(appId, { type: 'app', label: app.pkg.name + '@' + app.pkg.version, full: app.pkg.purl, sub: 'SBOM · ' + (app.sbom.origin || 'HasSBOM'),
+				status: app.gate.status, layer: 3, pkg: app.pkg, app: app });
+
+			edge(srcId, builderId, 'builtFrom', !p || !app.source);
+			edge(builderId, artId, 'builtBy', !p || !digest);
+			edge(artId, appId, 'IsOccurrence', !digest);
+
+			// dependency edges straight from GUAC's IsDependency graph
+			var seen = {}, queue = [app.pkg];
+			seen[app.pkg.nameKey] = true;
+			while (queue.length) {
+				var cur = queue.shift();
+				(model.depEdges[cur.nameKey] || []).forEach(function (e) {
+					var id = 'pkg:' + e.pkg.nameKey;
+					node(id, { type: 'package', label: pkgLabel(e.pkg), full: e.pkg.purl, pkg: e.pkg, layer: 4 });
+					edge('pkg:' + cur.nameKey, id, 'IsDependency');
+					if (!seen[e.pkg.nameKey]) { seen[e.pkg.nameKey] = true; queue.push(e.pkg); }
+				});
+			}
+
+			app.vulns.forEach(function (v) {
+				var pid = 'pkg:' + v.pkg.nameKey;
+				if (!nodes[pid]) node(pid, { type: 'package', label: pkgLabel(v.pkg), full: v.pkg.purl, pkg: v.pkg, layer: 4 });
+				var pn = nodes[pid];
+				pn.vulns = pn.vulns || {};
+				pn.vulns[v.id] = v;
+				var vid = 'vuln:' + v.id;
+				node(vid, { type: 'vuln', label: v.id, sub: v.score === null ? 'CVSS –' : 'CVSS ' + v.score.toFixed(1), severity: v.severity, status: 'none', vuln: v });
+				edge(pid, vid, 'CertifyVuln');
+			});
+			app.bad.forEach(function (b) {
+				Object.keys(nodes).forEach(function (id) {
+					var n = nodes[id];
+					if (n.pkg && (n.pkg.purl === b.key || n.pkg.nameKey === b.key)) { n.bad = b; }
+				});
+			});
+		});
+
+		// package status: bad / critical → fail, high / medium → warn
+		Object.keys(nodes).forEach(function (id) {
+			var n = nodes[id];
+			if (n.type !== 'package' && n.type !== 'app') return;
+			var vs = Object.keys(n.vulns || {}).map(function (k) { return n.vulns[k]; });
+			n.vulnList = vs.sort(function (a, b) { return SEV_RANK[a.severity] - SEV_RANK[b.severity]; });
+			n.counts = { critical: 0, high: 0, medium: 0, low: 0, unknown: 0 };
+			vs.forEach(function (v) { n.counts[v.severity]++; });
+			if (n.type === 'package') {
+				n.status = n.bad || n.counts.critical ? 'fail' : (n.counts.high || n.counts.medium) ? 'warn' : 'none';
+				n.sub = n.bad ? '악성 컴포넌트 (CertifyBad)' : vs.length ? summarize(n.counts) : '알려진 취약점 없음';
+			}
+		});
+
+		if (opts.riskOnly) pruneClean(nodes, edges);
+		if (opts.hideVulns) {
+			Object.keys(nodes).forEach(function (id) { if (nodes[id].type === 'vuln') delete nodes[id]; });
+			edges = edges.filter(function (e) { return nodes[e.from] && nodes[e.to]; });
+		}
+		return layout(nodes, edges);
+	}
+
+	/* Go major-version modules are stored as name "v4" under ".../jwt": show "jwt/v4" */
+	function pkgLabel(p) {
+		var name = p.name;
+		if (/^v\d+$/.test(name) && p.namespace) name = p.namespace.split('/').pop() + '/' + name;
+		return name + (p.version ? '@' + p.version : '');
+	}
+
+	function summarize(c) {
+		return ['critical', 'high', 'medium', 'low'].filter(function (s) { return c[s]; })
+			.map(function (s) { return s.charAt(0).toUpperCase() + ' ' + c[s]; }).join(' · ');
+	}
+
+	function shortBuilder(uri) {
+		if (!uri) return '(unknown)';
+		var m = uri.replace(/@.*$/, '').match(/\/([^\/]+?)(\.ya?ml)?$/);
+		var host = (uri.match(/^\w+:\/\/([^\/]+)/) || [])[1] || '';
+		return (host ? host.replace(/^www\./, '') + ' · ' : '') + (m ? m[1] : uri);
+	}
+
+	/* keep only packages that are risky or lead to something risky */
+	function pruneClean(nodes, edges) {
+		var out = {};
+		edges.forEach(function (e) { (out[e.from] = out[e.from] || []).push(e.to); });
+		var memo = {};
+		function risky(id, stack) {
+			if (memo[id] !== undefined) return memo[id];
+			if (stack[id]) return false;
+			stack[id] = true;
+			var n = nodes[id];
+			var r = n.type === 'vuln' || !!n.bad || (n.vulnList && n.vulnList.length > 0);
+			(out[id] || []).forEach(function (t) { if (risky(t, stack)) r = true; });
+			delete stack[id];
+			return (memo[id] = r);
+		}
+		Object.keys(nodes).forEach(function (id) {
+			if (nodes[id].type === 'package' && !risky(id, {})) delete nodes[id];
+		});
+		for (var i = edges.length - 1; i >= 0; i--) {
+			if (!nodes[edges[i].from] || !nodes[edges[i].to]) edges.splice(i, 1);
+		}
+	}
+
+	function layout(nodes, edges) {
+		var ids = Object.keys(nodes);
+		// longest-path layering for packages so every dependency edge points right
+		for (var iter = 0; iter < ids.length; iter++) {
+			var changed = false;
+			edges.forEach(function (e) {
+				var a = nodes[e.from], b = nodes[e.to];
+				if (b.type === 'package' && b.layer < a.layer + 1 && a.layer + 1 < 4 + ids.length) { b.layer = a.layer + 1; changed = true; }
+			});
+			if (!changed) break;
+		}
+		var maxPkg = 3;
+		ids.forEach(function (id) { if (nodes[id].type === 'package' || nodes[id].type === 'app') maxPkg = Math.max(maxPkg, nodes[id].layer); });
+		ids.forEach(function (id) { if (nodes[id].type === 'vuln') nodes[id].layer = maxPkg + 1; });
+
+		var cols = [];
+		ids.forEach(function (id) { var n = nodes[id]; (cols[n.layer] = cols[n.layer] || []).push(n); });
+		var parents = {};
+		edges.forEach(function (e) { (parents[e.to] = parents[e.to] || []).push(e.from); });
+
+		// order each column by the average row of its parents (barycenter) to cut crossings
+		cols.forEach(function (col, li) {
+			if (!col) return;
+			col.forEach(function (n, i) {
+				var ps = (parents[n.id] || []).map(function (p) { return nodes[p]; }).filter(function (p) { return p.layer < li && p.row !== undefined; });
+				n.bary = ps.length ? ps.reduce(function (s, p) { return s + p.row; }, 0) / ps.length : i;
+				if (n.type === 'vuln') n.bary += SEV_RANK[n.severity] * 0.001;
+			});
+			col.sort(function (a, b) { return a.bary - b.bary || (a.label < b.label ? -1 : 1); });
+			col.forEach(function (n, i) { n.row = i; });
+		});
+
+		var maxRows = Math.max.apply(null, cols.map(function (c) { return c ? c.length : 0; }));
+		var height = PAD * 2 + maxRows * NODE_H + (maxRows - 1) * ROW_GAP;
+		var x = PAD, colX = [];
+		cols.forEach(function (col, li) {
+			colX[li] = x;
+			x += (col && col[0] && col[0].type === 'vuln' ? VULN_W : NODE_W) + COL_GAP;
+		});
+		cols.forEach(function (col, li) {
+			if (!col) return;
+			var colH = col.length * NODE_H + (col.length - 1) * ROW_GAP;
+			var top = (height - colH) / 2;
+			col.forEach(function (n, i) {
+				n.w = n.type === 'vuln' ? VULN_W : NODE_W;
+				n.h = NODE_H;
+				n.x = colX[li];
+				n.y = top + i * (NODE_H + ROW_GAP);
+			});
+		});
+
+		edges.forEach(function (e) {
+			var a = nodes[e.from], b = nodes[e.to];
+			var x1 = a.x + a.w, y1 = a.y + a.h / 2, x2 = b.x, y2 = b.y + b.h / 2;
+			if (x2 <= x1) { // cycle / same column: loop around underneath
+				var low = Math.max(a.y, b.y) + NODE_H + 10;
+				e.d = 'M' + x1 + ',' + y1 + ' C' + (x1 + 40) + ',' + low + ' ' + (x2 - 40) + ',' + low + ' ' + x2 + ',' + y2;
+			} else {
+				var mx = (x1 + x2) / 2;
+				e.d = 'M' + x1 + ',' + y1 + ' C' + mx + ',' + y1 + ' ' + mx + ',' + y2 + ' ' + x2 + ',' + y2;
+			}
+			e.lx = (x1 + x2) / 2;
+			e.ly = (y1 + y2) / 2 - 6;
+		});
+
+		var list = ids.map(function (id) { return nodes[id]; });
+		return {
+			nodes: list, edges: edges, byId: nodes,
+			width: x - COL_GAP + PAD, height: height,
+			columns: cols.map(function (c, i) { return { x: colX[i], type: c && c[0] ? c[0].type : null }; })
+		};
+	}
+
+	/* every node upstream and downstream of id */
+	function connected(graph, id) {
+		var set = {}, up = {}, down = {};
+		graph.edges.forEach(function (e) {
+			(down[e.from] = down[e.from] || []).push(e.to);
+			(up[e.to] = up[e.to] || []).push(e.from);
+		});
+		function walk(start, adj) {
+			var stack = [start];
+			while (stack.length) {
+				var cur = stack.pop();
+				(adj[cur] || []).forEach(function (n) { if (!set[n]) { set[n] = true; stack.push(n); } });
+			}
+		}
+		set[id] = true;
+		walk(id, up);
+		walk(id, down);
+		return set;
+	}
+
 	global.GuacModel = {
 		QUERIES: QUERIES, SEVERITIES: SEVERITIES, buildModel: buildModel,
-		dependencyClosure: dependencyClosure, flattenPkg: flattenPkg
+		dependencyClosure: dependencyClosure, flattenPkg: flattenPkg,
+		buildGraph: buildGraph, connectedNodes: connected
 	};
 })(window);

@@ -10,6 +10,7 @@ GUAC GraphQL에서 다음 데이터를 읽어 애플리케이션 단위로 묶�
 | 탭 | GUAC 데이터 | 보는 것 |
 |---|---|---|
 | 릴리스 게이트 | 아래 전체 | 앱별 차단/경고/통과, 점검 항목, 의존성 트리 |
+| 공급망 그래프 | 아래 전체 | 소스 → 빌더 → 아티팩트 → 앱 → 직접/전이 의존성 → 취약점 체인. 끊긴 연결(provenance·소스 매핑 없음)은 빨간 점선, 마우스오버 시 경로 강조, 클릭 시 상세 |
 | 취약점 | `CertifyVuln`, `vulnerabilityMetadata` | CVE/GHSA, CVSS 심각도, 전이 의존성 유입 경로 |
 | 빌드 출처 (SLSA) | `HasSLSA`, `IsOccurrence` | 아티팩트별 provenance 유무, 빌더 신뢰 여부, 빌드 정의 |
 | 소스 보안 (Scorecard) | `scorecards`, `HasSourceAt` | OpenSSF Scorecard 히트맵 (Dangerous-Workflow, Token-Permissions, Pinned-Dependencies …) |

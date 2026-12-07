@@ -18,7 +18,7 @@
 		'Code-Review', 'Signed-Releases', 'SAST', 'CI-Tests', 'Vulnerabilities', 'Dependency-Update-Tool'];
 
 	angular.module('supplyChain', [])
-		.controller('SupplyChainController', ['$scope', '$http', '$q', function ($scope, $http, $q) {
+		.controller('SupplyChainController', ['$scope', '$http', '$q', '$timeout', function ($scope, $http, $q, $timeout) {
 			var raw = {};
 
 			$scope.tab = 'gate';
@@ -157,6 +157,69 @@
 				$scope.impact.query = text;
 				$scope.setTab('impact');
 				$scope.runImpact();
+			};
+
+			/* ---------- supply-chain graph ---------- */
+
+			var TYPE_LABEL = { source: '소스', builder: '빌드', artifact: '아티팩트', app: '애플리케이션', package: '패키지', vuln: '취약점' };
+			$scope.typeLabel = TYPE_LABEL;
+			$scope.graphOpts = { app: '', hideVulns: false, riskOnly: false, zoom: 1 };
+
+			$scope.$watchGroup(['model', 'graphOpts.app', 'graphOpts.hideVulns', 'graphOpts.riskOnly'], function () {
+				var m = $scope.model;
+				if (!m) return;
+				if (!$scope.graphOpts.app || ($scope.graphOpts.app !== '*' && !m.apps.some(function (a) { return a.pkg.purl === $scope.graphOpts.app; }))) {
+					$scope.graphOpts.app = m.apps.length ? m.apps[0].pkg.purl : '*';
+				}
+				var apps = $scope.graphOpts.app === '*' ? m.apps : m.apps.filter(function (a) { return a.pkg.purl === $scope.graphOpts.app; });
+				$scope.graph = GuacModel.buildGraph(m, apps, {
+					requireProvenance: $scope.policy.requireProvenance, minScorecard: $scope.policy.minScorecard,
+					hideVulns: $scope.graphOpts.hideVulns, riskOnly: $scope.graphOpts.riskOnly
+				});
+				$scope.graphColumns = columnHeaders($scope.graph);
+				$scope.graphFocus = null;
+				$scope.graphSel = null;
+				$timeout(fitGraph);
+			});
+
+			// scale the graph to the panel width (never above 100%)
+			function fitGraph() {
+				var wrap = document.querySelector('.graph-wrap');
+				if (!wrap || !$scope.graph) return;
+				$scope.graphOpts.zoom = Math.max(0.4, Math.min(1, (wrap.clientWidth - 2) / $scope.graph.width));
+			}
+			$scope.$watch('tab', function (t) { if (t === 'graph') $timeout(fitGraph); });
+
+			function columnHeaders(g) {
+				var pkgCols = 0;
+				return g.columns.filter(function (c) { return c.type; }).map(function (c) {
+					var label = c.type === 'package' ? (pkgCols++ ? '전이 의존성 (IsDependency)' : '직접 의존성 (IsDependency)')
+						: { source: '소스 저장소 (HasSourceAt)', builder: '빌더 (HasSLSA)', artifact: '아티팩트 (IsOccurrence)',
+							app: '애플리케이션 (HasSBOM)', vuln: '취약점 (CertifyVuln)' }[c.type];
+					return { x: c.x, label: label };
+				});
+			}
+
+			$scope.focusNode = function (n) {
+				$scope.graphFocus = n ? GuacModel.connectedNodes($scope.graph, n.id) : ($scope.graphSel ? GuacModel.connectedNodes($scope.graph, $scope.graphSel.id) : null);
+			};
+			$scope.selectNode = function (n) {
+				$scope.graphSel = $scope.graphSel === n ? null : n;
+				$scope.focusNode($scope.graphSel);
+			};
+			$scope.edgeLit = function (e) {
+				return $scope.graphFocus && $scope.graphFocus[e.from] && $scope.graphFocus[e.to];
+			};
+			$scope.chainEdge = function (e) {
+				return e.kind !== 'IsDependency' && e.kind !== 'CertifyVuln';
+			};
+			$scope.zoomGraph = function (f) {
+				if (f === 'fit') return fitGraph();
+				$scope.graphOpts.zoom = f ? Math.min(2, Math.max(0.3, $scope.graphOpts.zoom * f)) : 1;
+			};
+			$scope.showGraph = function (app) {
+				$scope.graphOpts.app = app.pkg.purl;
+				$scope.setTab('graph');
 			};
 
 			/* ---------- policy ---------- */

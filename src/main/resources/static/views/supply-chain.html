@@ -74,6 +74,7 @@
 
 	<nav class="tabs" ng-if="model">
 		<button ng-class="{active: tab === 'gate'}" ng-click="setTab('gate')">릴리스 게이트</button>
+		<button ng-class="{active: tab === 'graph'}" ng-click="setTab('graph')">공급망 그래프</button>
 		<button ng-class="{active: tab === 'vulns'}" ng-click="setTab('vulns')">취약점</button>
 		<button ng-class="{active: tab === 'slsa'}" ng-click="setTab('slsa')">빌드 출처 (SLSA)</button>
 		<button ng-class="{active: tab === 'scorecard'}" ng-click="setTab('scorecard')">소스 보안 (Scorecard)</button>
@@ -127,6 +128,7 @@
 									<span class="muted">{{c.detail | short:90}}</span>
 								</li>
 							</ul>
+							<p><a href="" ng-click="showGraph(app); $event.stopPropagation()">공급망 그래프로 보기 →</a></p>
 							<h3>추적 정보</h3>
 							<dl class="kv">
 								<dt>SBOM</dt><dd class="mono">{{app.sbom.uri | short:70}} <span class="muted">({{app.sbom.origin}})</span></dd>
@@ -155,6 +157,94 @@
 			</tbody>
 		</table>
 		<p class="muted small" ng-if="!model.apps.length">GUAC에 SBOM(HasSBOM)이 없습니다. CI에서 SBOM을 생성해 <code>guacone collect files</code>로 수집하세요.</p>
+	</section>
+
+
+	<!-- ================= Supply-chain graph ================= -->
+	<section class="panel" ng-if="model && tab === 'graph'">
+		<div class="panel-head">
+			<h2>공급망 그래프</h2>
+			<div class="filters">
+				<select ng-model="graphOpts.app">
+					<option ng-repeat="a in model.apps" value="{{a.pkg.purl}}">{{a.pkg.name}} {{a.pkg.version}}</option>
+					<option value="*">전체 애플리케이션</option>
+				</select>
+				<label class="toggle"><input type="checkbox" ng-model="graphOpts.riskOnly"> 위험 경로만</label>
+				<label class="toggle"><input type="checkbox" ng-model="graphOpts.hideVulns"> 취약점 노드 숨김</label>
+				<span class="zoom">
+					<button class="btn" ng-click="zoomGraph(0.8)" title="축소">−</button>
+					<button class="btn" ng-click="zoomGraph()" title="100%">{{graphOpts.zoom * 100 | number:0}}%</button>
+					<button class="btn" ng-click="zoomGraph(1.25)" title="확대">+</button>
+					<button class="btn" ng-click="zoomGraph('fit')" title="화면에 맞춤">맞춤</button>
+				</span>
+			</div>
+		</div>
+		<div class="legend graph-legend">
+			<span class="status fail"><i>✕</i>차단·Critical·악성</span>
+			<span class="status warn"><i>!</i>경고·High/Medium</span>
+			<span class="status pass"><i>✓</i>통과·신뢰</span>
+			<span ng-repeat="s in ['critical','high','medium','low']"><span class="swatch sev-{{s}}"></span>{{s | uppercase}}</span>
+			<span><svg width="28" height="8"><line x1="0" y1="4" x2="28" y2="4" class="gedge dashed"/></svg> 증거 없음 (끊긴 연결)</span>
+			<span class="muted">노드에 마우스를 올리면 연결 경로, 클릭하면 상세</span>
+		</div>
+
+		<div class="graph-wrap">
+			<svg class="graph" ng-attr-width="{{(graph.width) * graphOpts.zoom}}" ng-attr-height="{{(graph.height + 30) * graphOpts.zoom}}"
+				ng-attr-view_box="0 0 {{graph.width}} {{graph.height + 30}}" ng-click="selectNode(null)">
+				<defs>
+					<marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+						<path d="M0,0 L8,4 L0,8 z" class="arrowhead"/>
+					</marker>
+				</defs>
+				<text ng-repeat="c in graphColumns" class="col-head" ng-attr-x="{{c.x}}" y="14">{{c.label}}</text>
+				<g transform="translate(0,30)">
+					<path ng-repeat="e in graph.edges" class="gedge" ng-attr-d="{{e.d}}" marker-end="url(#arrow)"
+						ng-class="{dashed: e.dashed, lit: edgeLit(e), dim: graphFocus && !edgeLit(e)}"></path>
+					<text ng-repeat="e in graph.edges | filter:chainEdge" class="edge-label" text-anchor="middle"
+						ng-attr-x="{{e.lx}}" ng-attr-y="{{e.ly}}" ng-class="{dim: graphFocus && !edgeLit(e)}">{{e.kind}}</text>
+
+					<g ng-repeat="n in graph.nodes track by n.id" class="gnode t-{{n.type}} st-{{n.status}}"
+						ng-attr-transform="translate({{n.x}},{{n.y}})"
+						ng-class="{dim: graphFocus && !graphFocus[n.id], missing: n.missing, sel: graphSel === n, bad: n.bad}"
+						ng-mouseenter="focusNode(n)" ng-mouseleave="focusNode(null)" ng-click="selectNode(n); $event.stopPropagation()">
+						<title>{{typeLabel[n.type]}}: {{n.full || n.label}}{{n.sub ? '\n' + n.sub : ''}}</title>
+						<rect class="box" ng-attr-width="{{n.w}}" ng-attr-height="{{n.h}}" rx="6"></rect>
+						<rect ng-if="n.type === 'vuln'" class="sev-bar sev-{{n.severity}}" x="0" y="0" width="5" ng-attr-height="{{n.h}}" rx="2"></rect>
+						<text class="n-type" x="12" y="14">{{typeLabel[n.type]}}<tspan ng-if="n.type === 'vuln'"> · {{n.severity | uppercase}}</tspan></text>
+						<text class="n-label" x="12" y="29">{{n.label | short:(n.type === 'vuln' ? 22 : 27)}}</text>
+						<text class="n-sub" x="12" y="41">{{n.sub | short:(n.type === 'vuln' ? 22 : 30)}}</text>
+						<g ng-if="n.status === 'fail' || n.status === 'warn' || n.status === 'pass'" class="n-status"
+							ng-attr-transform="translate({{n.w - 14}},14)">
+							<circle r="8"></circle>
+							<text text-anchor="middle" y="3.5">{{n.status === 'fail' ? '✕' : n.status === 'warn' ? '!' : '✓'}}</text>
+						</g>
+					</g>
+				</g>
+			</svg>
+		</div>
+
+		<div class="node-detail" ng-if="graphSel">
+			<div class="impact-head">
+				<span ng-if="graphSel.status === 'fail' || graphSel.status === 'warn' || graphSel.status === 'pass'" class="status {{graphSel.status}}"><i>{{graphSel.status === 'fail' ? '✕' : graphSel.status === 'warn' ? '!' : '✓'}}</i></span>
+				<span class="tag">{{typeLabel[graphSel.type]}}</span>
+				<span class="strong mono">{{graphSel.full || graphSel.label}}</span>
+				<span class="muted">{{graphSel.sub}}</span>
+			</div>
+			<p ng-if="graphSel.missing" class="muted">GUAC에 이 연결을 뒷받침하는 증거가 없습니다. CI에서 해당 메타데이터(SLSA provenance, 아티팩트 다이제스트, 소스 매핑)를 수집하세요.</p>
+			<p ng-if="graphSel.bad"><span class="status fail"><i>✕</i>CertifyBad</span> {{graphSel.bad.justification}}</p>
+			<ul class="tree" ng-if="graphSel.vulnList.length">
+				<li ng-repeat="v in graphSel.vulnList"><span class="sev-label"><span class="swatch sev-{{v.severity}}"></span>{{v.id}}</span>
+					<span class="muted small">CVSS {{v.score === null ? '–' : (v.score | number:1)}}</span></li>
+			</ul>
+			<ul class="checks" ng-if="graphSel.type === 'app'">
+				<li ng-repeat="c in graphSel.app.gate.checks"><span class="status {{c.status}}"><i>{{c.status === 'fail' ? '✕' : c.status === 'warn' ? '!' : '✓'}}</i></span><span class="strong">{{c.name}}</span> <span class="muted">{{c.detail | short:90}}</span></li>
+			</ul>
+			<p>
+				<a href="" ng-if="graphSel.type === 'package'" ng-click="impactFor(graphSel.pkg.nameKey)">이 패키지를 쓰는 모든 앱 보기 →</a>
+				<a href="" ng-if="graphSel.type === 'vuln'" ng-click="impactFor(graphSel.label)">이 취약점의 영향 범위 →</a>
+				<a ng-if="graphSel.type === 'vuln'" target="_blank" rel="noopener" ng-href="https://osv.dev/vulnerability/{{graphSel.label}}">OSV에서 보기</a>
+			</p>
+		</div>
 	</section>
 
 	<!-- ================= Vulnerabilities ================= -->
